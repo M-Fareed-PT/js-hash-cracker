@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Hash Cracker — Terminal UI Demo</title>
+
+  <!-- SparkMD5 must load before our code uses it -->
+  <script src="https://cdn.jsdelivr.net/npm/spark-md5@3.0.2/spark-md5.min.js"></script>
+
+  <style>
+    :root{
+      --bg:#05060a; --screen:#071017; --text:#8ff08f; --muted:#4c6b6b; --accent:#66d9ef;
+      --accent-2:#7dd3fc; --good:#8ef78e; --bad:#ff7b7b;
+    }
+    html,body{height:100%; margin:0; background:linear-gradient(180deg,#01040a 0%, #051021 100%); font-family: "Share Tech Mono", monospace, monospace;}
+    .wrap{max-width:980px;margin:36px auto;padding:20px;}
+    .card{background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01)); border-radius:10px; padding:18px; border:1px solid rgba(255,255,255,0.03); box-shadow: 0 10px 40px rgba(2,6,23,0.7);}
+    header{display:flex; justify-content:space-between; align-items:center; gap:12px;}
+    h1{margin:0;color:var(--text); font-size:18px}
+    .controls{display:flex; gap:8px; align-items:center;}
+    button{background:#072434;border:0;color:var(--text); padding:8px 10px;border-radius:8px; cursor:pointer}
+    button.primary{background:var(--accent); color:#022; font-weight:700}
+    button.danger{background:#842020}
+    input[type=text]{padding:8px;border-radius:6px;border:1px solid rgba(255,255,255,0.03); background:#051220; color:var(--text); width:420px}
+    .terminal{
+      margin-top:12px; background:var(--screen); border-radius:8px; padding:12px; min-height:360px; color:var(--text);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.02);
+      overflow:auto; font-size:14px; line-height:1.35;
+    }
+    .log-line{white-space:pre-wrap; margin:4px 0;}
+    .muted{color:var(--muted)}
+    .time{color:#5fd3b0; margin-right:8px}
+    .cursor{display:inline-block; width:10px; background:var(--text); margin-left:4px; animation:blink 1s steps(2,start) infinite; vertical-align:bottom; height:14px}
+    @keyframes blink {50%{opacity:0}}
+
+    .progress-bar{height:12px; background:rgba(255,255,255,0.03); border-radius:999px; overflow:hidden; margin-top:12px;}
+    .progress-fill{height:100%; width:0%; background:linear-gradient(90deg,var(--accent), var(--accent-2)); transition:width 140ms linear}
+    .meta{display:flex; gap:16px; margin-top:10px; color:var(--muted); font-size:13px; align-items:center}
+
+    .notice{margin-top:10px; font-size:12px; color:var(--muted)}
+    label.small{font-size:13px;color:var(--muted); margin-right:8px}
+    input[type=file]{color:var(--muted);}
+    .success{color:var(--good)}
+    .error{color:var(--bad)}
+    .sep{color:rgba(255,255,255,0.03); margin:12px 0}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <header>
+        <h1>🔐 Hash Cracker — Terminal Demo</h1>
+        <div class="controls">
+          <input id="hashInput" type="text" placeholder="Enter MD5 hash (32 hex chars)">
+          <button id="startBtn" class="primary">Start</button>
+          <button id="stopBtn" class="danger" disabled>Stop</button>
+        </div>
+      </header>
+
+      <div class="terminal" id="terminal" aria-live="polite" role="log"></div>
+
+      <div style="display:flex;gap:10px;align-items:center;margin-top:10px;">
+        <div class="progress-bar" style="flex:1">
+          <div id="progressFill" class="progress-fill"></div>
+        </div>
+        <div style="min-width:220px" class="meta">
+          <div id="attempts">Attempts: 0</div>
+          <div id="speed">Speed: 0 /s</div>
+          <div id="elapsed">Elapsed: 0.00s</div>
+        </div>
+      </div>
+
+      <div style="display:flex; gap:12px; align-items:center; margin-top:8px;">
+        <label class="small">Upload wordlist (optional):</label>
+        <input id="wordlistFile" type="file" accept=".txt">
+        <button id="loadDemo" class="">Load demo list</button>
+      </div>
+
+      <div class="notice">Ethics: Only test hashes you own or have permission to test. This is a demo UI — real cracking tools are different.</div>
+    </div>
+  </div>
+
+<script>
+/* ---------------------------
+   Demo dictionary (default)
+   --------------------------- */
+let dictionary = [
+  "password", "123456", "admin", "qwerty", "letmein",
+  "welcome", "abc123", "monkey", "dragon", "iloveyou"
+];
+
+/* UI elements */
+const terminal = document.getElementById('terminal');
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const hashInput = document.getElementById('hashInput');
+const progressFill = document.getElementById('progressFill');
+const attemptsEl = document.getElementById('attempts');
+const speedEl = document.getElementById('speed');
+const elapsedEl = document.getElementById('elapsed');
+const wordlistFile = document.getElementById('wordlistFile');
+const loadDemo = document.getElementById('loadDemo');
+
+let stopRequested = false;
+let attempts = 0;
+let startedAt = 0;
+
+/* small utility: append a line; supports typing animation */
+function appendLine(text, {typeSpeed = 0, cls = ''} = {}) {
+  const line = document.createElement('div');
+  line.className = 'log-line ' + cls;
+  terminal.appendChild(line);
+  terminal.scrollTop = terminal.scrollHeight;
+
+  if (!typeSpeed) {
+    line.textContent = text;
+    // short cursor flash for realism
+    const cursor = document.createElement('span'); cursor.className = 'cursor';
+    line.appendChild(cursor);
+    setTimeout(()=> cursor.remove(), 500);
+    return Promise.resolve();
+  }
+
+  return new Promise(resolve => {
+    let i = 0;
+    const cursor = document.createElement('span'); cursor.className = 'cursor';
+    function step() {
+      line.textContent = text.slice(0, i);
+      if (!line.contains(cursor)) line.appendChild(cursor);
+      terminal.scrollTop = terminal.scrollHeight;
+      i++;
+      if (i <= text.length) {
+        setTimeout(step, typeSpeed);
+      } else {
+        setTimeout(()=> { cursor.remove(); resolve(); }, 200);
+      }
+    }
+    step();
+  });
+}
+
+function promptPrefix() {
+  const ts = new Date().toLocaleTimeString();
+  return `[${ts}] root@crack:~$ `;
+}
+
+/* hash function using SparkMD5 (fast & reliable in-browser) */
+function md5(msg) {
+  return SparkMD5.hash(msg);
+}
+
+/* small sleep helper */
+function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+
+/* update UI stats */
+function updateStats(totalDone, total) {
+  const elapsed = (performance.now() - startedAt) / 1000;
+  const speed = (attempts / Math.max(0.001, elapsed)).toFixed(1);
+  attemptsEl.textContent = `Attempts: ${attempts}`;
+  speedEl.textContent = `Speed: ${speed} /s`;
+  elapsedEl.textContent = `Elapsed: ${elapsed.toFixed(2)}s`;
+  if (total && total > 0) {
+    progressFill.style.width = ((totalDone / total) * 100).toFixed(2) + '%';
+  }
+}
+
+/* create a few fake candidate variations for visual effect */
+function makeFakeCandidate(base, i) {
+  const variants = [
+    s => s,
+    s => s + '1',
+    s => s + '!',
+    s => s.replace(/o/g, '0'),
+    s => s + Math.floor(Math.random()*99),
+    s => '_' + s,
+    s => s.split('').reverse().join('')
+  ];
+  return variants[i % variants.length](base);
+}
+
+/* Main cracking routine with typing animation and responsive batching */
+async function crackHashTerminal(targetHash) {
+  // reset flags/stats
+  stopRequested = false;
+  attempts = 0;
+  startedAt = performance.now();
+  progressFill.style.width = '0%';
+  attemptsEl.textContent = 'Attempts: 0';
+  speedEl.textContent = 'Speed: 0 /s';
+  elapsedEl.textContent = 'Elapsed: 0.00s';
+
+  // sanity check
+  if (!/^[a-f0-9]{32}$/.test(targetHash)) {
+    await appendLine(promptPrefix() + 'Invalid MD5 hash. Expecting 32 hex characters.', {typeSpeed: 2, cls: 'muted'});
+    return;
+  }
+
+  // header
+  await appendLine(promptPrefix() + 'Initializing cracking engine...', {typeSpeed: 2});
+  await appendLine(promptPrefix() + `Dictionary loaded: ${dictionary.length} entries`, {typeSpeed: 2, cls: 'muted'});
+  await appendLine(promptPrefix() + 'Beginning attack sequence', {typeSpeed: 2});
+
+  const total = dictionary.length;
+  // batch sizes for responsiveness: perform one real check per iteration but show several visual attempts
+  const visualPerReal = 4;
+  for (let idx = 0; idx < total && !stopRequested; idx++) {
+    const word = dictionary[idx];
+    const wordHash = md5(word);
+
+    // show some visual attempts (variants)
+    for (let v = 0; v < visualPerReal && !stopRequested; v++) {
+      const fake = makeFakeCandidate(word, v);
+      const lineStr = promptPrefix() + `trying: ${fake}`;
+      // type faster for fake attempts to not be slow; tune type speed here
+      await appendLine(lineStr, {typeSpeed: 6});
+      attempts++;
+      updateStats(idx + (v / visualPerReal), total);
+      // brief pause
+      await sleep(20);
+    }
+
+    if (stopRequested) break;
+
+    // the "real" check (slightly slower typing)
+    const checkLine = promptPrefix() + `checking: ${word}`;
+    await appendLine(checkLine, {typeSpeed: 8, cls: 'muted'});
+    attempts++;
+    updateStats(idx + 1, total);
+
+    if (wordHash === targetHash) {
+      const timeTaken = (performance.now() - startedAt) / 1000;
+      await appendLine(promptPrefix() + `✅ Match found: "${word}" (hash: ${wordHash})`, {typeSpeed: 3});
+      await appendLine(promptPrefix() + `Summary: Attempts=${attempts} Time=${timeTaken.toFixed(2)}s`, {typeSpeed: 2, cls: 'muted'});
+      progressFill.style.width = '100%';
+      return;
+    }
+
+    // yield control in case UI needs to handle input (keeps browser responsive)
+    await sleep(30);
+  }
+
+  if (!stopRequested) {
+    await appendLine(promptPrefix() + '❌ No match found in dictionary.', {typeSpeed: 2});
+  } else {
+    await appendLine(promptPrefix() + '⏸️ Attack stopped by user.', {typeSpeed: 2, cls: 'muted'});
+  }
+}
+
+/* Event wiring */
+startBtn.addEventListener('click', async () => {
+  const h = (hashInput.value || '').trim().toLowerCase();
+  startBtn.disabled = true;
+  stopBtn.disabled = false;
+  // keep terminal history but separate runs visually
+  const sep = document.createElement('div'); sep.className = 'sep'; sep.textContent = '─'.repeat(80);
+  terminal.appendChild(sep);
+  await crackHashTerminal(h);
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+});
+
+stopBtn.addEventListener('click', () => {
+  stopRequested = true;
+});
+
+/* Load a text file of words as dictionary */
+wordlistFile.addEventListener('change', (ev) => {
+  const file = ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    dictionary = e.target.result.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    appendLine(promptPrefix() + `Loaded ${dictionary.length} words from file.`, {typeSpeed: 2, cls: 'muted'});
+  };
+  reader.readAsText(file);
+});
+
+loadDemo.addEventListener('click', () => {
+  dictionary = [
+    "password", "123456", "admin", "qwerty", "letmein",
+    "welcome", "abc123", "monkey", "dragon", "iloveyou"
+  ];
+  appendLine(promptPrefix() + `Loaded demo dictionary (${dictionary.length} entries)`, {typeSpeed: 2, cls: 'muted'});
+});
+
+/* initial welcome */
+(async function init() {
+  terminal.innerHTML = '';
+  await appendLine(promptPrefix() + 'Welcome to the Hash Cracker Terminal Demo', {typeSpeed: 2});
+  await appendLine(promptPrefix() + 'Tip: paste an MD5 and press Start. Demo animates attempts while checking dictionary entries.', {typeSpeed: 2, cls: 'muted'});
+})();
+</script>
+</body>
+</html>
